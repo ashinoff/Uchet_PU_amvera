@@ -38,7 +38,22 @@ KEYCLOAK_ISSUER = f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}"
 KEYCLOAK_JWKS_URL = f"{KEYCLOAK_ISSUER}/protocol/openid-connect/certs"
 
 _JWKS_TTL_SECONDS = 3600
-_jwks_cache: dict = {"keys": None, "fetched_at": 0.0}
+# После неудачной попытки не ходим в Keycloak столько секунд — иначе каждый
+# запрос ждёт таймаут 5 с, пока сеть до waw0 лежит.
+_JWKS_RETRY_SECONDS = 300
+# Запасная копия публичных ключей realm (снята с JWKS_URL). Публичные — не
+# секрет. Используется, когда Keycloak недоступен из региона (сбой 24.12.2026:
+# msk1 не видел waw0, вход падал с 401). При ротации ключей — обновить файл.
+_JWKS_FALLBACK_FILE = os.path.join(os.path.dirname(__file__), "keycloak_jwks.json")
+_jwks_cache: dict = {"keys": None, "fetched_at": 0.0, "failed_at": 0.0}
+
+
+def _load_fallback_jwks() -> Optional[dict]:
+    try:
+        with open(_JWKS_FALLBACK_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
 
 
 class TokenError(Exception):
@@ -54,13 +69,20 @@ def _fetch_jwks() -> dict:
 def _get_jwks(force: bool = False) -> dict:
     now = time.time()
     stale = (now - _jwks_cache["fetched_at"]) > _JWKS_TTL_SECONDS
-    if force or _jwks_cache["keys"] is None or stale:
+    recently_failed = (now - _jwks_cache["failed_at"]) < _JWKS_RETRY_SECONDS
+    if (force or _jwks_cache["keys"] is None or stale) and not recently_failed:
         try:
             _jwks_cache["keys"] = _fetch_jwks()
+            _jwks_cache["fetched_at"] = now
+            _jwks_cache["failed_at"] = 0.0
         except Exception as exc:
-            # Keycloak недоступен или не тот KEYCLOAK_URL — понятная причина в лог.
-            raise TokenError(f"JWKS недоступен по {KEYCLOAK_JWKS_URL} ({exc.__class__.__name__})")
-        _jwks_cache["fetched_at"] = now
+            _jwks_cache["failed_at"] = now
+            # Keycloak недоступен — работаем на последних ключах или запасной копии.
+            print(f"⚠️ JWKS недоступен по {KEYCLOAK_JWKS_URL} ({exc.__class__.__name__}) — использую сохранённые ключи")
+    if _jwks_cache["keys"] is None:
+        _jwks_cache["keys"] = _load_fallback_jwks()
+    if _jwks_cache["keys"] is None:
+        raise TokenError(f"JWKS недоступен по {KEYCLOAK_JWKS_URL}, запасной копии нет")
     return _jwks_cache["keys"]
 
 
