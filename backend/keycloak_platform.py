@@ -11,10 +11,10 @@ TTL — Keycloak не дёргается на каждый запрос. Сам 
 
 Переменные окружения (значения по умолчанию — боевые адреса платформы):
   PLATFORM_SSO       — true/false, фиче-флаг (по умолчанию false)
-  KEYCLOAK_URL       — https://keycloak-waw-ashinoff.waw0.amvera.tech
+  KEYCLOAK_URL       — https://keycloak-waw-ashinoff.waw0.amvera.dev
   KEYCLOAK_REALM     — platform
   KEYCLOAK_AZP       — web-desktop
-  PLATFORM_ORIGIN    — https://sue-system-2-ashinoff.waw0.amvera.tech
+  PLATFORM_ORIGIN    — https://sue-system-2-ashinoff.waw0.amvera.dev
   SVET_ACCESS_ROLE   — realm-роль, без которой не пускать (пусто — пускать всех; было svet-user)
 """
 import os
@@ -26,15 +26,18 @@ from typing import Optional
 from jose import JWTError, jwt
 
 PLATFORM_SSO = os.getenv("PLATFORM_SSO", "false").lower() in ("1", "true", "yes")
-KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "https://keycloak-waw-ashinoff.waw0.amvera.tech").rstrip("/")
+KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "https://keycloak-waw-ashinoff.waw0.amvera.dev").rstrip("/")
 KEYCLOAK_REALM = os.getenv("KEYCLOAK_REALM", "platform")
 KEYCLOAK_AZP = os.getenv("KEYCLOAK_AZP", "web-desktop")
-PLATFORM_ORIGIN = os.getenv("PLATFORM_ORIGIN", "https://sue-system-2-ashinoff.waw0.amvera.tech")
+PLATFORM_ORIGIN = os.getenv("PLATFORM_ORIGIN", "https://sue-system-2-ashinoff.waw0.amvera.dev")
 # Пусто (по умолчанию) — пускаем всех вошедших в платформу: роль в «Светлячке»
 # определяется по email из своей базы (решение владельца 24.11.2026).
 SVET_ACCESS_ROLE = os.getenv("SVET_ACCESS_ROLE", "").strip()
 
 KEYCLOAK_ISSUER = f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}"
+# Keycloak пишет в iss свой основной адрес. После блокировки amvera.tech (24.12.2026)
+# ходим в него по .amvera.dev, а в токенах пока остаётся старый — принимаем оба.
+KEYCLOAK_ISSUERS = {KEYCLOAK_ISSUER, f"https://keycloak-waw-ashinoff.waw0.amvera.tech/realms/{KEYCLOAK_REALM}"}
 KEYCLOAK_JWKS_URL = f"{KEYCLOAK_ISSUER}/protocol/openid-connect/certs"
 
 _JWKS_TTL_SECONDS = 3600
@@ -116,12 +119,14 @@ def verify_token(token: str) -> dict:
             token,
             key,
             algorithms=[header.get("alg", "RS256")],
-            issuer=KEYCLOAK_ISSUER,
-            options={"verify_aud": False},  # public-клиент: aud обычно "account"
+            options={"verify_aud": False, "verify_iss": False},  # public-клиент: aud обычно "account"
         )
     except JWTError as exc:
         # Покрывает плохую подпись / просрочен / не тот issuer.
         raise TokenError(f"невалидный токен ({exc.__class__.__name__})")
+
+    if claims.get("iss") not in KEYCLOAK_ISSUERS:
+        raise TokenError(f"неожиданный issuer: {claims.get('iss')!r}")
 
     azp = claims.get("azp")
     if azp != KEYCLOAK_AZP:
